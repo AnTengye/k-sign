@@ -2,7 +2,9 @@ import base64
 import html
 import io
 import json
+from http.cookiejar import Cookie
 import os
+import stat
 import tempfile
 import types
 import unittest
@@ -50,6 +52,8 @@ class FakeSession:
         if (method, urlparse(url).path) != (want_method, path):
             raise AssertionError(f"Expected {want_method} {path}, got {method} {urlparse(url).path}")
         self.calls.append((method, path, kwargs))
+        if callable(result):
+            return result(self, method, url, **kwargs)
         return result
 
     def get(self, url, **kwargs):
@@ -208,6 +212,173 @@ class MoxingSignTests(unittest.TestCase):
             self.assertEqual([{"x": 70, "y": 20}, {"x": 20, "y": 20}], self.signer._click_points(data))
             ocr.classification = lambda raw: "甲"
             self.assertIsNone(self.signer._click_points(data))
+
+    def test_persisted_session_skips_cold_login_and_captcha_on_subsequent_runs(self):
+        def make_cookie(name, value, domain="mox.moxing.app"):
+            return Cookie(
+                0, name, value, None, False, domain, False, False,
+                "/", True, True, None, True, None, None, {}, False,
+            )
+
+        def login_ok(sess, _method, _url, **_kwargs):
+            sess.cookies.set_cookie(make_cookie("remember_web_59ba36", "remember-secret"))
+            sess.cookies.set_cookie(make_cookie("laravel_session", "s1"))
+            sess.cookies.set_cookie(make_cookie("XSRF-TOKEN", "csrf1%2Fok"))
+            return response({"success": True})
+
+        session1 = self.session([
+            ("GET", "/login", page()),
+            ("POST", "/api/forum/captcha/go/click/challenge", response({"data": {"key": "challenge"}})),
+            ("POST", "/api/forum/captcha/go/click/verify", response({"data": {"pass": "private-pass"}})),
+            ("POST", "/api/forum/login", login_ok),
+            ("GET", "/forum/sign", page(False)),
+            ("GET", "/forum/sign", page(False)),
+            ("POST", "/api/forum/check-in/sign", response({"success": True})),
+            ("GET", "/forum/sign", page(True)),
+        ])
+        with patch.object(self.signer, "_click_points", return_value=[{"x": 20, "y": 30}]):
+            self.assertTrue(self.signer.run())
+        self.assertFalse(session1.expected)
+
+        session_file = self.signer._session_file()
+        self.assertIsNotNone(session_file)
+        self.assertTrue(session_file.is_file())
+        self.assertEqual(0o600, stat.S_IMODE(session_file.stat().st_mode))
+
+        signer2 = moxing.MoxingSign()
+
+        def probe_refresh_csrf(sess, _method, _url, **_kwargs):
+            sess.cookies.set_cookie(make_cookie("XSRF-TOKEN", "csrf2%2Fnew"))
+            return page(False)
+
+        session2 = FakeSession([
+            ("GET", "/forum/sign", probe_refresh_csrf),
+            ("POST", "/api/forum/check-in/sign", response({"success": True})),
+            ("GET", "/forum/sign", page(True)),
+        ])
+        session2.cookies.clear()
+        signer2.session = session2
+        with patch.object(signer2, "_click_captcha", side_effect=AssertionError("must reuse persisted session")):
+            self.assertTrue(signer2.run())
+        self.assertFalse(session2.expected)
+        self.assertEqual(3, len(session2.calls))
+        self.assertFalse(any(path == "/login" for _, path, _ in session2.calls))
+        self.assertEqual("csrf2/new", session2.calls[1][2]["headers"]["X-XSRF-TOKEN"])
+        self.assertNotIn("remember-secret", signer2.log())
+
+    def test_expired_persisted_session_clears_cache_and_falls_back_to_password_login(self):
+        expired_cookie = {
+            "version": 0, "name": "remember_web_59ba36", "value": "stale-secret",
+            "port": None, "port_specified": False, "domain": "mox.moxing.app",
+            "domain_specified": False, "domain_initial_dot": False, "path": "/",
+            "path_specified": True, "secure": True, "expires": None, "discard": True,
+            "comment": None, "comment_url": None, "rfc2109": False, "rest": {},
+        }
+        moxing._write_private_json(
+            self.signer._session_file(),
+            {"source_digest": self.signer._source_digest(), "cookies": [expired_cookie]},
+        )
+
+        def login_ok(sess, _method, _url, **_kwargs):
+            sess.cookies.set_cookie(
+                Cookie(
+                    0, "remember_web_59ba36", "fresh-secret", None, False, "mox.moxing.app",
+                    False, False, "/", True, True, None, True, None, None, {}, False,
+                )
+            )
+            sess.cookies.set_cookie(
+                Cookie(
+                    0, "XSRF-TOKEN", "fresh%2Fcsrf", None, False, "mox.moxing.app",
+                    False, False, "/", True, True, None, True, None, None, {}, False,
+                )
+            )
+            return response({"success": True})
+
+        def login_page(sess, _method, _url, **_kwargs):
+            sess.cookies.set_cookie(
+                Cookie(
+                    0, "XSRF-TOKEN", "login%2Fcsrf", None, False, "mox.moxing.app",
+                    False, False, "/", True, True, None, True, None, None, {}, False,
+                )
+            )
+            return page()
+
+        session = self.session([
+            ("GET", "/forum/sign", page()),
+            ("GET", "/login", login_page),
+            ("POST", "/api/forum/captcha/go/click/challenge", response({"data": {"key": "challenge"}})),
+            ("POST", "/api/forum/captcha/go/click/verify", response({"data": {"pass": "private-pass"}})),
+            ("POST", "/api/forum/login", login_ok),
+            ("GET", "/forum/sign", page(False)),
+            ("GET", "/forum/sign", page(False)),
+            ("POST", "/api/forum/check-in/sign", response({"success": True})),
+            ("GET", "/forum/sign", page(True)),
+        ])
+        with patch.object(self.signer, "_click_points", return_value=[{"x": 20, "y": 30}]):
+            self.assertTrue(self.signer.run())
+        self.assertFalse(session.expected)
+        saved = json.loads(self.signer._session_file().read_text(encoding="utf-8"))
+        self.assertEqual("fresh-secret", next(c["value"] for c in saved["cookies"] if c["name"] == "remember_web_59ba36"))
+        self.assertNotIn("stale-secret", self.signer.log())
+        self.assertNotIn("fresh-secret", self.signer.log())
+
+    def test_gateway_failure_during_session_probe_preserves_persisted_session_file(self):
+        saved_cookie = {
+            "version": 0, "name": "remember_web_59ba36", "value": "keep-secret",
+            "port": None, "port_specified": False, "domain": "mox.moxing.app",
+            "domain_specified": False, "domain_initial_dot": False, "path": "/",
+            "path_specified": True, "secure": True, "expires": None, "discard": True,
+            "comment": None, "comment_url": None, "rfc2109": False, "rest": {},
+        }
+        moxing._write_private_json(
+            self.signer._session_file(),
+            {"source_digest": self.signer._source_digest(), "cookies": [saved_cookie]},
+        )
+        session = self.session([
+            ("GET", "/forum/sign", response(status=502, text="Bad Gateway")),
+            ("GET", "/login", response(status=502, text="Bad Gateway")),
+        ])
+        with self.assertRaises(SignExecutionError):
+            self.signer.run()
+        self.assertFalse(session.expected)
+        self.assertTrue(self.signer._session_file().is_file())
+
+    def test_cookie_only_mode_signs_without_password_and_fails_cleanly_when_expired(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.dict(os.environ, {
+                "SIGN_COOKIE_MOXING": "remember_web_x=secret-cookie; XSRF-TOKEN=csrf%2Fcookie",
+                "SIGN_PROXY_MOXING": "off",
+                "SIGN_SUMMARY_DIR": folder,
+            }, clear=True):
+                signer = moxing.MoxingSign()
+                self.assertNotIn("SIGN_UP_MOXING", os.environ)
+                session = FakeSession([
+                    ("GET", "/forum/sign", page(False)),
+                    ("POST", "/api/forum/check-in/sign", response({"success": True})),
+                    ("GET", "/forum/sign", page(True)),
+                ])
+                session.cookies.clear()
+                signer.session = session
+                with patch.object(signer, "_click_captcha", side_effect=AssertionError("cookie mode must skip captcha")):
+                    self.assertTrue(signer.run())
+                self.assertFalse(session.expected)
+                self.assertEqual("csrf/cookie", session.calls[1][2]["headers"]["X-XSRF-TOKEN"])
+                self.assertNotIn("secret-cookie", signer.log())
+
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.dict(os.environ, {
+                "SIGN_COOKIE_MOXING": "remember_web_x=expired-cookie; XSRF-TOKEN=csrf%2Fcookie",
+                "SIGN_PROXY_MOXING": "off",
+                "SIGN_SUMMARY_DIR": folder,
+            }, clear=True):
+                signer = moxing.MoxingSign()
+                session = FakeSession([("GET", "/forum/sign", page())])
+                session.cookies.clear()
+                signer.session = session
+                with self.assertRaises(SignExecutionError):
+                    signer.run()
+                self.assertEqual(1, len(session.calls))
+                self.assertNotIn("expired-cookie", signer.log())
 
 
 if __name__ == "__main__":

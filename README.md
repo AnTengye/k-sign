@@ -79,6 +79,8 @@ SIGN_URL_MOXING=https://mox.live
 ```
 
 `SIGN_URL_MOXING` 可省略，旧地址 `https://moxing.app` 会自动映射到 2.0 域名。
+脚本默认将登录后的持久会话 Cookie 以 `0600` 权限保存在状态目录（可通过 `SIGN_STATE_DIR_MOXING` 指定，容器默认 `/app/Dumb-Panel/moxing` 或 `/ql/data/moxing`，本地默认 `data/moxing`），次日起优先复用有效会话直接完成无验证码签到，仅在会话过期时自动回退账号密码登录。
+也可选配置 `SIGN_COOKIE_MOXING`（可单独使用免填 `SIGN_UP_MOXING`，或与 `SIGN_UP_MOXING` 同时配置作失效兜底）。
 脚本从页面读取各场景的验证方式：登录的原生 GoCaptcha 文字点选使用现有
 `ddddocr==1.5.6` 的文字检测、默认和 Beta OCR 模型匹配坐标，服务端校验通过后
 提交 `captcha_pass` 登录；每日签到场景为 `none` 时直接提交，不再请求图片验证码。
