@@ -112,3 +112,29 @@ python3 dupan.py
 ```
 
 完整配置、持久目录和验证范围见 [百度网盘签到说明](docs/dupan.md)。
+
+## 爱丽丝书屋每日经验任务
+
+`alicesw.py` 对接爱丽丝书屋新版 `/api/v1` 接口，自动完成三项每日经验任务并回读 `/api/v1/users/me/experience` 与 `/api/v1/users/me/experience-logs` 核验到账状态：
+
+- **每日登录**：`+10 EXP`（通过 `POST /api/v1/auth/login` + 图片验证码自动识别触发；当日已入账时直接复用持久会话，不再重复登录）
+- **每日阅读**：`+5 EXP / 章`，上限 `50 EXP`（拉取未读免费章节并按 `Asia/Shanghai` 自然日校验剩余额度）
+- **每日分享**：`+5 EXP / 本`，上限 `15 EXP`（调用 `POST /api/v1/books/{id}/share`，`channel="link"`，不发公开动态）
+
+环境变量配置：
+
+```text
+SIGN_UP_ALICESW=邮箱|密码
+# 可选：自定义站源，留空默认使用 https://www.alicesw.com 并在遇到拦截/不可达时自动切换可用镜像
+SIGN_URL_ALICESW=https://www.alicesw.com
+# 可选：令牌会话（refresh_token 或 access_token|refresh_token）；注意刷新令牌不会触发每日登录 +10 EXP
+SIGN_TOKEN_ALICESW=
+# 可选：代理开关（默认开启，未设置 SIGN_UP_PROXY 时自动直连）
+SIGN_PROXY_ALICESW=on
+```
+
+会话令牌及已读/已分享记录默认以 `0600` 权限保存在状态目录（`SIGN_STATE_DIR_ALICESW` / `/app/Dumb-Panel/alicesw` / `/ql/data/alicesw` / `data/alicesw`）。也支持只读状态检查：
+
+```bash
+python3 alicesw.py --status
+```
