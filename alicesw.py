@@ -763,16 +763,17 @@ class AliceSwSign(BaseSign):
         batch_success = 0
         batch_target = max(1, math.ceil(snapshot["read_remaining"] / snapshot["read_per_chapter"]))
         rate_limited = False
+        reader_blocked = False
 
         for page in range(1, MAX_BOOK_PAGES + 1):
-            if snapshot["read_remaining"] <= 0 or fetched_count >= MAX_CHAPTER_FETCHES or rate_limited:
+            if snapshot["read_remaining"] <= 0 or fetched_count >= MAX_CHAPTER_FETCHES or rate_limited or reader_blocked:
                 break
             books = self._get_book_page(page)
             if not books:
                 break
 
             for book in books:
-                if snapshot["read_remaining"] <= 0 or fetched_count >= MAX_CHAPTER_FETCHES or rate_limited:
+                if snapshot["read_remaining"] <= 0 or fetched_count >= MAX_CHAPTER_FETCHES or rate_limited or reader_blocked:
                     break
                 free_count = book.get("free_chapter_count")
                 if isinstance(free_count, int) and free_count <= 0:
@@ -782,7 +783,7 @@ class AliceSwSign(BaseSign):
                     continue
 
                 for chapter_no in chapter_nos:
-                    if snapshot["read_remaining"] <= 0 or fetched_count >= MAX_CHAPTER_FETCHES or rate_limited:
+                    if snapshot["read_remaining"] <= 0 or fetched_count >= MAX_CHAPTER_FETCHES or rate_limited or reader_blocked:
                         break
                     if chapter_no in attempted_this_run or chapter_no in self._read_chapter_nos:
                         continue
@@ -795,6 +796,19 @@ class AliceSwSign(BaseSign):
                     if resp.status_code == 429:
                         self.pwl("每日阅读：请求触发限流（HTTP 429），停止继续拉取章节")
                         rate_limited = True
+                        break
+                    if (
+                        resp.status_code == 403
+                        and isinstance(payload, dict)
+                        and payload.get("code") in ("READER_TICKET_REQUIRED", "BOOK_SOURCE_BLOCKED")
+                    ):
+                        err_code = payload.get("code")
+                        err_msg = _extract_error_message(payload, "站点要求浏览器阅读校验")
+                        self.pwl(
+                            f"每日阅读：被站点阅读防护拦截（{err_code}：{err_msg}），"
+                            f"已跳过每日阅读，仅统计每日登录与每日分享"
+                        )
+                        reader_blocked = True
                         break
                     if resp.status_code != 200 or not isinstance(payload, dict):
                         continue
@@ -816,6 +830,8 @@ class AliceSwSign(BaseSign):
                             )
 
         self._save_state()
+        if reader_blocked:
+            return True
         if snapshot["read_remaining"] <= 0 and batch_success == 0:
             final_snapshot = snapshot
         else:

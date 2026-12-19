@@ -417,6 +417,123 @@ class AliceSwSignTests(unittest.TestCase):
         self.assertFalse(self.signer.read_chapters_task())
         self.assertFalse(sess.expected)
 
+    def test_read_task_fails_fast_on_reader_ticket_required(self):
+        self.signer._access_token = make_jwt("access")
+        self.signer._cached_snapshot = {
+            "today_date": self.today,
+            "current_level": 4,
+            "current_exp": 625,
+            "next_level_exp": 1000,
+            "today_total_gained": 10,
+            "daily_login_gained": 10,
+            "daily_login_target": 10,
+            "read_gained": 0,
+            "read_cap": 50,
+            "read_remaining": 50,
+            "read_per_chapter": 5,
+            "share_gained": 0,
+            "share_cap": 15,
+            "share_per_book": 5,
+        }
+        sess = self.attach_session(
+            [
+                ("GET", "/api/v1/books", make_response({"code": 200, "data": {"books": [{"id": 1001, "free_chapter_count": 3}]}})),
+                ("GET", "/api/v1/books/1001/chapters", make_response({"code": 200, "data": [
+                    {"chapter_no": 9001, "is_free": True, "status": "published"},
+                    {"chapter_no": 9002, "is_free": True, "status": "published"},
+                    {"chapter_no": 9003, "is_free": True, "status": "published"},
+                ]})),
+                ("GET", "/api/v1/chapters/9001", make_response(
+                    {"code": "READER_TICKET_REQUIRED", "error": "请通过浏览器正常访问阅读页面"},
+                    status=403,
+                )),
+            ]
+        )
+        self.assertTrue(self.signer.read_chapters_task())
+        self.assertFalse(sess.expected)
+        chapter_calls = [url for _, url, _ in sess.calls if "/api/v1/chapters/" in url]
+        self.assertEqual(1, len(chapter_calls))
+        self.assertIn("READER_TICKET_REQUIRED", self.signer.log())
+        self.assertIn("仅统计每日登录与每日分享", self.signer.log())
+
+    def test_run_succeeds_on_login_and_share_when_reading_is_blocked(self):
+        access = make_jwt("access")
+        refresh = make_jwt("refresh", exp_offset=7 * 86400)
+        books = [
+            {"id": 1001, "free_chapter_count": 2},
+            {"id": 1002, "free_chapter_count": 2},
+            {"id": 1003, "free_chapter_count": 2},
+        ]
+        sess = self.attach_session(
+            [
+                ("POST", "/api/v1/auth/captcha", make_response({"code": 200, "data": {"captcha_id": "cid1", "image": CAPTCHA_DATA_URI}})),
+                ("POST", "/api/v1/auth/login", make_response({
+                    "code": 200,
+                    "data": {
+                        "tokens": {"access_token": access, "refresh_token": refresh},
+                        "user": {"id": 51346, "nickname": "alice-reader"},
+                    },
+                })),
+                ("GET", "/api/v1/users/me/experience", exp_payload(read_gained=0, today_total=10, current_exp=35)),
+                ("GET", "/api/v1/users/me/experience-logs", logs_payload([
+                    {"id": 1, "reason": "daily_login", "amount": 10, "created_at": self.ts},
+                ])),
+                ("GET", "/api/v1/books", make_response({"code": 200, "data": {"books": books}})),
+                ("GET", "/api/v1/books/1001/chapters", make_response({"code": 200, "data": [
+                    {"chapter_no": 9001, "is_free": True, "status": "published"},
+                    {"chapter_no": 9002, "is_free": True, "status": "published"},
+                ]})),
+                ("GET", "/api/v1/chapters/9001", make_response(
+                    {"code": "READER_TICKET_REQUIRED", "error": "请通过浏览器正常访问阅读页面"},
+                    status=403,
+                )),
+                ("POST", "/api/v1/books/1001/share", make_response({"data": {"exp_gained": 5}})),
+                ("POST", "/api/v1/books/1002/share", make_response({"data": {"exp_gained": 5}})),
+                ("POST", "/api/v1/books/1003/share", make_response({"data": {"exp_gained": 5}})),
+                ("GET", "/api/v1/users/me/experience", exp_payload(read_gained=0, today_total=25, current_exp=50)),
+                ("GET", "/api/v1/users/me/experience-logs", logs_payload([
+                    {"id": 4, "reason": "share_book", "amount": 5, "created_at": self.ts},
+                    {"id": 3, "reason": "share_book", "amount": 5, "created_at": self.ts},
+                    {"id": 2, "reason": "share_book", "amount": 5, "created_at": self.ts},
+                    {"id": 1, "reason": "daily_login", "amount": 10, "created_at": self.ts},
+                ])),
+            ]
+        )
+        with patch.object(self.signer, "_recognize_captcha", return_value="77v3"):
+            self.assertTrue(self.signer.run())
+        self.assertFalse(sess.expected)
+
+        # 若分享未达标，即使阅读跳过仍应失败
+        failed_signer = alicesw.AliceSwSign()
+        failed_signer.request_interval = 0
+        failed_sess = FakeSession(
+            [
+                ("GET", "/api/v1/users/me/experience", exp_payload(read_gained=0, today_total=10, current_exp=35)),
+                ("GET", "/api/v1/users/me/experience-logs", logs_payload([
+                    {"id": 1, "reason": "daily_login", "amount": 10, "created_at": self.ts},
+                ])),
+                ("GET", "/api/v1/books", make_response({"code": 200, "data": {"books": [{"id": 2001, "free_chapter_count": 1}]}})),
+                ("GET", "/api/v1/books/2001/chapters", make_response({"code": 200, "data": [
+                    {"chapter_no": 9101, "is_free": True, "status": "published"},
+                ]})),
+                ("GET", "/api/v1/chapters/9101", make_response(
+                    {"code": "READER_TICKET_REQUIRED", "error": "请通过浏览器正常访问阅读页面"},
+                    status=403,
+                )),
+                ("POST", "/api/v1/books/2001/share", make_response({"data": {"exp_gained": 5}})),
+                ("GET", "/api/v1/books", make_response({"code": 200, "data": {"books": []}})),
+                ("GET", "/api/v1/users/me/experience", exp_payload(read_gained=0, today_total=15, current_exp=40)),
+                ("GET", "/api/v1/users/me/experience-logs", logs_payload([
+                    {"id": 2, "reason": "share_book", "amount": 5, "created_at": self.ts},
+                    {"id": 1, "reason": "daily_login", "amount": 10, "created_at": self.ts},
+                ])),
+            ]
+        )
+        failed_signer.session = failed_sess
+        with self.assertRaises(SignExecutionError):
+            failed_signer.run()
+        self.assertFalse(failed_sess.expected)
+
 
 if __name__ == "__main__":
     unittest.main()

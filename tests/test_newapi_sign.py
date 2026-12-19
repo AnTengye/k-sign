@@ -103,7 +103,7 @@ def _install_stubs():
 
 _install_stubs()
 
-from newapi import NewApiSign, discover_app_keys
+from newapi import NewApiSign, collect_token_entries, discover_app_keys, main as newapi_main
 from base import SignExecutionError
 
 
@@ -333,6 +333,75 @@ class ErrorIsolationTests(unittest.TestCase):
                     pass
 
             self.assertEqual(executed_keys, ["NEWAPI", "NEWAPI_X"])
+
+
+class TokenAndSummaryTests(unittest.TestCase):
+    def test_collect_token_entries_supports_bare_and_prefixed_tokens(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"SIGN_TOKENS_NEWAPI_T": "\n5073|tok_a\n\nnap_bare_token_123\n"}, clear=True):
+            entries = collect_token_entries("NEWAPI_T")
+        self.assertEqual([("5073", "tok_a"), (None, "nap_bare_token_123")], entries)
+
+        for bad in ("5073|", "|tok_only", "bad token with space"):
+            with patch.dict(os.environ, {"SIGN_TOKENS_NEWAPI_T": bad}, clear=True):
+                with self.assertRaises(ValueError):
+                    collect_token_entries("NEWAPI_T")
+
+    def test_bare_token_login_resolves_user_id_and_updates_app_name(self):
+        from unittest.mock import patch
+
+        env = {
+            "SIGN_URL_NEWAPI_LLMPM": "https://api.llm.pm",
+            "SIGN_TOKENS_NEWAPI_LLMPM": "nap_test_token_value",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            s = NewApiSign(
+                app_key="NEWAPI_LLMPM",
+                app_name="new-api-NEWAPI_LLMPM",
+                token_entry=(None, "nap_test_token_value"),
+                auto_user_app_name=True,
+            )
+            s.session = FakeSession([
+                FakeResponse(payload={"success": True, "data": {"id": 5073, "display_name": "tester"}}),
+            ])
+            self.assertTrue(s.login())
+            self.assertEqual("Bearer nap_test_token_value", s.session.headers.get("Authorization"))
+            self.assertEqual("5073", s.session.headers.get("New-Api-User"))
+            self.assertEqual("new-api-NEWAPI_LLMPM-5073", s.app_name)
+            self.assertEqual([("get", "https://api.llm.pm/api/user/self")], s.session.calls)
+
+    def test_bare_token_login_fails_on_401_or_unsuccessful_payload(self):
+        from unittest.mock import patch
+
+        env = {
+            "SIGN_URL_NEWAPI_LLMPM": "https://api.llm.pm",
+            "SIGN_TOKENS_NEWAPI_LLMPM": "nap_invalid_token",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            s = NewApiSign(
+                app_key="NEWAPI_LLMPM",
+                app_name="new-api-NEWAPI_LLMPM",
+                token_entry=(None, "nap_invalid_token"),
+                auto_user_app_name=True,
+            )
+            s.session = FakeSession([FakeResponse(status_code=401, payload={"success": False, "message": "无效令牌"})])
+            self.assertFalse(s.login())
+
+            s.session = FakeSession([FakeResponse(status_code=200, payload={"success": False, "message": "令牌已失效"})])
+            self.assertFalse(s.login())
+
+    def test_main_records_summary_failure_on_invalid_token_config(self):
+        from unittest.mock import patch
+
+        env = {
+            "SIGN_URL_NEWAPI_LLMPM": "https://api.llm.pm",
+            "SIGN_TOKENS_NEWAPI_LLMPM": "5073|",
+        }
+        with patch.dict(os.environ, env, clear=True), patch("newapi.record_daily_result") as mock_record:
+            ok = newapi_main()
+        self.assertFalse(ok)
+        mock_record.assert_called_once_with("new-api-NEWAPI_LLMPM", False)
 
 
 if __name__ == "__main__":

@@ -15,11 +15,11 @@ import os
 import re
 import sys
 
-from base import BaseSign
+from base import BaseSign, SignExecutionError, record_daily_result
 
 
 class NewApiSign(BaseSign):
-    def __init__(self, app_key="NEWAPI", app_name="new-api", token_entry=None):
+    def __init__(self, app_key="NEWAPI", app_name="new-api", token_entry=None, auto_user_app_name=False):
         if token_entry is None:
             token_entries = collect_token_entries(app_key)
             if len(token_entries) == 1:
@@ -44,6 +44,7 @@ class NewApiSign(BaseSign):
         self.skip_login = False
         self.skip_reason = ""
         self.token_entry = token_entry
+        self._auto_user_app_name = bool(auto_user_app_name)
 
     def pre(self):
         if self.token_entry is not None:
@@ -81,8 +82,33 @@ class NewApiSign(BaseSign):
             user_id, token = self.token_entry
             self.session.headers.update({
                 "Authorization": f"Bearer {token}",
-                "New-Api-User": str(user_id),
             })
+            if user_id:
+                self.session.headers.update({"New-Api-User": str(user_id)})
+                return True
+            try:
+                resp = self.session.get(f"{self.base_url}/api/user/self")
+            except Exception as e:
+                self.pwl(f"获取用户信息失败: {e}")
+                return False
+            if resp.status_code != 200:
+                self.pwl(f"令牌校验失败: HTTP {resp.status_code}")
+                return False
+            try:
+                data = resp.json()
+            except Exception:
+                self.pwl(f"用户信息解析失败: {resp.text}")
+                return False
+            if not isinstance(data, dict) or data.get("success") is False:
+                msg = data.get("message", "令牌校验失败") if isinstance(data, dict) else "令牌校验失败"
+                self.pwl(msg)
+                return False
+            user_data = data.get("data")
+            resolved_id = user_data.get("id") if isinstance(user_data, dict) else None
+            if resolved_id is not None:
+                self.session.headers.update({"New-Api-User": str(resolved_id)})
+                if getattr(self, "_auto_user_app_name", False):
+                    self.app_name = f"new-api-{self.app_key}-{resolved_id}"
             return True
         if self.skip_login:
             return True
@@ -165,10 +191,16 @@ def collect_token_entries(app_key):
         value = line.strip()
         if not value:
             continue
-        parts = value.split("|", 1)
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-            raise ValueError(f"SIGN_TOKENS_{app_key} 第 {index} 行格式无效，应为 user_id|token")
-        entries.append((parts[0].strip(), parts[1].strip()))
+        if "|" in value:
+            parts = value.split("|", 1)
+            user_id, token = parts[0].strip(), parts[1].strip()
+            if not user_id or not token:
+                raise ValueError(f"SIGN_TOKENS_{app_key} 第 {index} 行格式无效，应为 user_id|token 或纯 token")
+            entries.append((user_id, token))
+        else:
+            if any(ch.isspace() for ch in value):
+                raise ValueError(f"SIGN_TOKENS_{app_key} 第 {index} 行格式无效，应为 user_id|token 或纯 token")
+            entries.append((None, value))
     return entries
 
 
@@ -186,16 +218,28 @@ def run_site(app_key):
         all_success = True
         for index, token_entry in enumerate(token_entries, 1):
             user_id, _ = token_entry
-            print(f"[{app_key}] Token {index}/{len(token_entries)} user_id={user_id}")
+            if user_id:
+                app_name = f"new-api-{app_key}-{user_id}"
+                auto_user_app_name = False
+            else:
+                app_name = f"new-api-{app_key}" if len(token_entries) == 1 else f"new-api-{app_key}-{index}"
+                auto_user_app_name = True
+            print(f"[{app_key}] Token {index}/{len(token_entries)} user_id={user_id or 'auto'}")
             try:
                 signer = NewApiSign(
                     app_key=app_key,
-                    app_name=f"new-api-{app_key}-{user_id}",
+                    app_name=app_name,
                     token_entry=token_entry,
+                    auto_user_app_name=auto_user_app_name,
                 )
                 signer.run()
             except Exception as e:
-                print(f"[{app_key}] Token user_id={user_id} failed: {e}")
+                print(f"[{app_key}] Token user_id={user_id or 'auto'} failed: {e}")
+                if not isinstance(e, SignExecutionError):
+                    try:
+                        record_daily_result(app_name, False)
+                    except Exception as rec_err:
+                        print(f"记录每日汇总结果失败: {rec_err}")
                 all_success = False
         return all_success
 
@@ -204,7 +248,7 @@ def run_site(app_key):
     return True
 
 
-if __name__ == "__main__":
+def main():
     keys = discover_app_keys()
     failed = False
     if not keys:
@@ -217,6 +261,15 @@ if __name__ == "__main__":
                 failed = True
         except Exception as e:
             print(f"[{app_key}] Failed: {e}")
+            if not isinstance(e, SignExecutionError):
+                try:
+                    record_daily_result(f"new-api-{app_key}", False)
+                except Exception as rec_err:
+                    print(f"记录每日汇总结果失败: {rec_err}")
             failed = True
-    if failed:
+    return not failed
+
+
+if __name__ == "__main__":
+    if not main():
         sys.exit(1)

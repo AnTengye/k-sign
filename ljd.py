@@ -36,6 +36,7 @@ class LJDSign(BaseSign):
         self.session.headers.update({"User-Agent": self.user_agent})
         # 支持的方法
         self.exec_method = ["auto_reply", "sign"]
+        self._reply_succeeded = None
 
     def login(self) -> bool:
         if self.login_type == "login_cookie":
@@ -124,6 +125,9 @@ class LJDSign(BaseSign):
             return True
         if state is None:
             self.pwl("无法读取当前账号签到状态，请检查登录状态或页面结构")
+            return False
+        if getattr(self, "_reply_succeeded", None) is False:
+            self.pwl("今日自动回帖未成功，跳过滑块验证与签到提交")
             return False
         headers = {
             "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
@@ -371,13 +375,67 @@ class LJDSign(BaseSign):
         return None
 
     def auto_reply(self) -> bool:
-        target, title = self.get_target()
-        if target == "":
+        targets = self.get_targets()
+        if not targets:
             self.pwl("帖子获取失败")
+            self._reply_succeeded = False
             return False
-        return self.reply(target, title)
+        for idx, (target, title) in enumerate(targets[:3], 1):
+            if idx == 1:
+                self.pwl(f"第一个帖子链接：{target},标题:{title}")
+            else:
+                self.pwl(f"切换候选帖子({idx})：{target},标题:{title}")
+            if self.reply(target, title):
+                self._reply_succeeded = True
+                return True
+        self._reply_succeeded = False
+        return False
 
-    def get_target(self) -> (str, str):
+    def extract_candidate_targets(self, html: str, today_str: str = None) -> list:
+        selector = Selector(text=html)
+        today_str = today_str or datetime.date.today().strftime("[%m-%d]")
+        has_divider = bool(selector.xpath('//tr[contains(@class,"tr2")][contains(.,"普通主题")]'))
+        in_normal_section = not has_divider
+        today_candidates = []
+        fallback_candidates = []
+
+        rows = selector.xpath(
+            '//tr[contains(@class,"tr2") or ./td[contains(@class,"tal")][@id][starts-with(@id,"td_")]]'
+        )
+        for tr in rows:
+            tr_class = tr.xpath("@class").extract_first("") or ""
+            if "tr2" in tr_class.split():
+                tr_text = "".join(tr.xpath(".//text()").getall())
+                if "普通主题" in tr_text:
+                    in_normal_section = True
+                continue
+            if not in_normal_section:
+                continue
+            tal_td = tr.xpath('./td[contains(@class,"tal")][@id][starts-with(@id,"td_")]')
+            if not tal_td:
+                continue
+            tal_td = tal_td[0]
+            img_srcs = tr.xpath(".//img/@src").getall()
+            if any(("headtopic" in src or "topiclock" in src) for src in img_srcs):
+                continue
+            tid = (tal_td.xpath("@id").extract_first("") or "")[3:].strip()
+            if not (tid.isdigit() and len(tid) > 2):
+                continue
+            title = "".join(
+                tal_td.xpath('.//a[contains(@href,"read.php?tid=")][contains(@class,"subject")]//text()').getall()
+            ).strip()
+            if not title:
+                continue
+            row_text = "".join(tal_td.xpath(".//text()").getall()).strip()
+            candidate = (self.build_read_url(tid), title)
+            if row_text.startswith(today_str):
+                today_candidates.append(candidate)
+            else:
+                fallback_candidates.append(candidate)
+
+        return today_candidates + fallback_candidates
+
+    def get_targets(self) -> list:
         self.pwl("获取第一个帖子")
         url = f"{self.base_url}/thread.php?fid=57"
         payload = {}
@@ -398,26 +456,16 @@ class LJDSign(BaseSign):
             'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/103.0.0.0 Safari/537.36'
         }
         response = self.session.get(url, headers=headers, data=payload)
-        selector = Selector(response=response)
-        t_id = ''
-        t_title = ''
-        today_str = datetime.date.today().strftime("[%m-%d]")
-        for tal_td in selector.xpath('//td[contains(@class,"tal")][@id][starts-with(@id,"td_")]'):
-            row_text = ''.join(tal_td.xpath(".//text()").getall()).strip()
-            if not row_text.startswith(today_str):
-                continue
-            tid = tal_td.xpath("@id").extract_first()[3:]
-            title = ''.join(
-                tal_td.xpath('.//a[contains(@href,"read.php?tid=")][contains(@class,"subject")]//text()').getall()
-            ).strip()
-            if len(tid) > 2 and title:
-                t_id = tid
-                t_title = title
-                break
-        result = self.build_read_url(t_id)
-        self.pwl(f"第一个帖子链接：{result},标题:{t_title}")
-        if t_id == '':
+        response = self.pass_safe_challenge(response, url)
+        return self.extract_candidate_targets(response.text)
+
+    def get_target(self) -> (str, str):
+        targets = self.get_targets()
+        if not targets:
+            self.pwl(f"第一个帖子链接：{self.build_read_url('')},标题:")
             return "", ""
+        result, t_title = targets[0]
+        self.pwl(f"第一个帖子链接：{result},标题:{t_title}")
         return result, t_title
 
     def build_read_url(self, tid: str) -> str:

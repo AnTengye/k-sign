@@ -10,6 +10,7 @@ import os
 import re
 import time
 
+from requests.packages.urllib3.util.retry import Retry
 from scrapy import Selector
 
 import slidecode
@@ -20,6 +21,16 @@ from urllib.parse import quote, urljoin
 class LaoWangSSign(BaseSign):
     def __init__(self):
         super(LaoWangSSign, self).__init__("https://laowang.vip", app_name="老王论坛", app_key="LW", proxy=True)
+        for adapter in getattr(self.session, "adapters", {}).values():
+            adapter.max_retries = Retry(
+                total=2,
+                connect=2,
+                read=1,
+                status=1,
+                backoff_factor=1,
+                status_forcelist=[502, 503, 504],
+                respect_retry_after_header=False,
+            )
         self.retry_times = 3
         self.login_type = "login_cookie" if os.getenv("SIGN_COOKIE_LW") else "login"
         # 随机生成一个t

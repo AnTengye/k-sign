@@ -20,7 +20,7 @@ class FXAcgSign(BaseSign):
 
     def __init__(self):
         super(FXAcgSign, self).__init__("https://feixueacg.org", app_name="飞雪ACG", app_key="FXACG",
-                                        proxy=True)
+                                        proxy=True, timeout=20)
 
         self.retry_times = 3
         # The sign-in plugin currently sends HTTP 503 with Retry-After: 3600.

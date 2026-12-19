@@ -55,6 +55,80 @@ class RuntimeRepairTests(unittest.TestCase):
         self.assertTrue(signer._login())
         signer._code_login.assert_called_once_with()
 
+    def test_sijis_login_post_sends_referer_and_origin_headers(self):
+        import sijis
+
+        signer = sijis.SiJiSSign.__new__(sijis.SiJiSSign)
+        signer.base_url = "https://xsijishe.net"
+        signer.username, signer.password = "fixture", "fixture"
+        signer.login_resp_success = r"succeedhandle_login\('(.*?)'"
+        signer.pwl = Mock()
+        signer.session = Mock()
+        form = '<form action="member.php?mod=logging&amp;loginhash=abc"><input name="formhash" value="fh1"><input name="password"></form>'
+        login_url = "https://xsijishe.net/member.php?mod=logging&action=login"
+        signer.session.get.return_value = self._response(form, login_url)
+        signer.session.post.return_value = self._response("<root><![CDATA[<script>succeedhandle_login('/forum.php', 'ok');</script>]]></root>")
+
+        self.assertTrue(signer._login())
+        post_headers = signer.session.post.call_args.kwargs["headers"]
+        self.assertEqual(login_url, post_headers["Referer"])
+        self.assertEqual("https://xsijishe.net", post_headers["Origin"])
+
+    def test_sijis_persists_and_reuses_saved_session_cookies(self):
+        import stat
+        import tempfile
+        from pathlib import Path
+        import sijis
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {
+                "SIGN_UP_SJS": "fixture|secret",
+                "SIGN_URL_SJS": "https://xsijishe.net",
+                "SIGN_PROXY_SJS": "false",
+                "SIGN_STATE_DIR_SJS": tmpdir,
+            }
+            with patch.dict(os.environ, env, clear=True):
+                signer = sijis.SiJiSSign()
+            signer.pwl = Mock()
+
+            form = '<form action="member.php?mod=logging&amp;loginhash=abc"><input name="formhash" value="fh1"><input name="password"></form>'
+            login_url = "https://xsijishe.net/member.php?mod=logging&action=login"
+
+            def fake_post(url, **kwargs):
+                signer.session.cookies.set("SgL6_2132_auth", "valid-auth-cookie", domain="xsijishe.net", path="/")
+                return self._response("<root><![CDATA[<script>succeedhandle_login('/forum.php', 'ok');</script>]]></root>")
+
+            with patch.object(signer.session, "get", side_effect=[self._response(form, login_url), self._response("ok")]), \
+                 patch.object(signer.session, "post", side_effect=fake_post):
+                self.assertTrue(signer._login())
+
+            session_file = Path(tmpdir) / "session.json"
+            self.assertTrue(session_file.is_file())
+            self.assertEqual(0o600, stat.S_IMODE(session_file.stat().st_mode))
+
+            # Second run reuses saved cookies without posting password
+            with patch.dict(os.environ, env, clear=True):
+                reused = sijis.SiJiSSign()
+            reused.pwl = Mock()
+            logged_in_page = self._response('<a href="member.php?mod=logging&action=logout">退出</a><span class="btn btnvisted"></span>')
+            with patch.object(reused.session, "get", return_value=logged_in_page) as mock_get, \
+                 patch.object(reused.session, "post", side_effect=AssertionError("should not post login when session valid")):
+                self.assertTrue(reused._login())
+                self.assertTrue(reused.sign())
+            # Cached sign page is reused directly without redundant GET
+            self.assertEqual(1, mock_get.call_count)
+            self.assertEqual("valid-auth-cookie", reused.session.cookies.get("SgL6_2132_auth"))
+
+            # Third run falls back to password login when saved session expires
+            with patch.dict(os.environ, env, clear=True):
+                expired = sijis.SiJiSSign()
+            expired.pwl = Mock()
+            guest_page = self._response('<form><input name="password"></form>')
+            with patch.object(expired.session, "get", side_effect=[guest_page, self._response(form, login_url), self._response("ok")]), \
+                 patch.object(expired.session, "post", return_value=self._response("<root><![CDATA[<script>succeedhandle_login('/forum.php', 'ok');</script>]]></root>")) as mock_post:
+                self.assertTrue(expired._login())
+            mock_post.assert_called_once()
+
     def test_sijis_requires_real_signed_marker_and_post_sign_readback(self):
         import sijis
 
@@ -197,22 +271,66 @@ class RuntimeRepairTests(unittest.TestCase):
         signer.session.post.assert_called_once()
         self.assertEqual(3, signer.session.get.call_count)
 
-    def test_titi_login_reads_checkin_state_without_loading_mission_history(self):
+    def test_titi_login_reads_mission_state_and_verifies_sign_readback(self):
         import titi
 
         signer = titi.TitiSign.__new__(titi.TitiSign)
         signer.base_url = "https://example.test"
         signer.url_info = urlparse(signer.base_url)
         signer.username, signer.password = "fixture", "fixture"
+        signer.sign_path = "wp-json/b2/v1/userMission"
+        signer.is_sign = False
         signer.session = Mock()
         signer.session.headers = {}
-        signer.session.post.return_value = types.SimpleNamespace(status_code=200, text='{"name":"fixture","token":"fixture-token","credit":10}')
         signer.pwl = Mock()
-        signer.get_info = Mock(return_value=True)
-        signer.get_mission = Mock(side_effect=AssertionError("Mission history is not needed for check-in"))
+
+        # Login calls get_mission instead of get_info (task_.finish is NOT daily check-in status)
+        signer.session.post.return_value = types.SimpleNamespace(
+            status_code=200,
+            text='{"name":"fixture","token":"fixture-token","credit":2520,"task_":{"total":6,"finish":1}}',
+        )
+        signer.get_info = Mock(side_effect=AssertionError("task_.finish must not be used for check-in status"))
+        signer.get_mission = Mock(return_value=True)
         self.assertTrue(signer._login())
-        signer.get_info.assert_called_once_with()
-        signer.get_mission.assert_not_called()
+        signer.get_mission.assert_called_once_with()
+        signer.get_info.assert_not_called()
+
+        # Real get_mission parses mission.date / mission.credit accurately
+        del signer.get_mission
+        signer.session.post.return_value = types.SimpleNamespace(
+            status_code=200,
+            text=json.dumps({"mission": {"date": "", "credit": 0, "always": "65"}}),
+        )
+        self.assertTrue(signer.get_mission())
+        self.assertFalse(signer.is_sign)
+
+        signer.session.post.return_value = types.SimpleNamespace(
+            status_code=200,
+            text=json.dumps({"mission": {"date": "2026-12-19 08:02:01", "credit": 10, "always": "66"}}),
+        )
+        self.assertTrue(signer.get_mission())
+        self.assertTrue(signer.is_sign)
+
+        # sign() supports both flat and nested mission payloads and requires readback confirmation
+        for payload in (
+            {"credit": 10, "date": "2026-12-19 21:00:00"},
+            {"mission": {"credit": 12, "date": "2026-12-19 21:00:00"}},
+        ):
+            signer.is_sign = False
+            signer.session.post.side_effect = [
+                types.SimpleNamespace(status_code=200, text=json.dumps(payload)),
+                types.SimpleNamespace(status_code=200, text=json.dumps({"mission": {"date": "2026-12-19 21:00:00", "credit": 10, "always": "66"}})),
+            ]
+            self.assertTrue(signer.sign())
+            self.assertTrue(signer.is_sign)
+
+        # If readback still says unsigned, sign() must return False
+        signer.is_sign = False
+        signer.session.post.side_effect = [
+            types.SimpleNamespace(status_code=200, text=json.dumps({"mission": {"credit": 10}})),
+            types.SimpleNamespace(status_code=200, text=json.dumps({"mission": {"date": "", "credit": 0, "always": "65"}})),
+        ]
+        self.assertFalse(signer.sign())
 
     def test_splus_reads_verifyhash_from_current_task_page(self):
         import splus
@@ -287,10 +405,20 @@ class RuntimeRepairTests(unittest.TestCase):
                 self.assertFalse(signer.sign())
             self.assertEqual(1, Handler.calls)
             self.assertIn("3600", signer.pwl.call_args.args[0])
+            self.assertEqual(20, signer.session.adapters["https://"].timeout)
         finally:
             server.shutdown()
             server.server_close()
             worker.join()
+
+    def test_laowang_bounds_502_retries_and_ignores_retry_after(self):
+        import laowang
+
+        with patch.dict(os.environ, {"SIGN_UP_LW": "fixture|fixture", "SIGN_PROXY_LW": "false"}, clear=True):
+            signer = laowang.LaoWangSSign()
+        retry = signer.session.adapters["https://"].max_retries
+        self.assertIs(False, retry.respect_retry_after_header)
+        self.assertLessEqual(retry.status, 1)
 
     def test_feixue_signs_from_homepage_and_confirms_via_readback_despite_error_redirect(self):
         import fxacg

@@ -668,6 +668,111 @@ class SiteRepairTests(unittest.TestCase):
             ljd.LJDSign._tencent_slider_distance(meta_no_img, TINY_PNG, TINY_PNG)
         self.assertNotIsInstance(cm.exception, StopIteration)
 
+    def test_ljd_extract_candidate_targets_prefers_today_and_falls_back_to_normal_threads(self):
+        import importlib
+        import ljd
+
+        html = """
+        <table><tbody style="table-layout:fixed;">
+          <tr class="tr3 t_one">
+            <td><img src="images/wind/file/headtopic_3.gif"></td>
+            <td class="tal" id="td_14022439">[12-18] <a href="read.php?tid=14022439" class="subject">置顶公告</a></td>
+          </tr>
+          <tr class="tr2"><td colspan="5">普通主题</td></tr>
+          <tr class="tr3 t_one">
+            <td></td>
+            <td class="tal" id="td_3733">.nav-container { background: transparent; }</td>
+          </tr>
+          <tr class="tr3 t_one">
+            <td><img src="images/wind/thread/topiclock.gif"></td>
+            <td class="tal" id="td_28990001">[12-18] <a href="read.php?tid=28990001" class="subject">锁定帖</a></td>
+          </tr>
+          <tr class="tr3 t_one">
+            <td><img src="images/wind/thread/topichot.gif"></td>
+            <td class="tal" id="td_28945481">[12-16] <a href="read.php?tid=28945481" class="subject">普通旧帖A</a></td>
+          </tr>
+          <tr class="tr3 t_one">
+            <td><img src="images/wind/thread/topichot.gif"></td>
+            <td class="tal" id="td_28961689">[12-19] <a href="read.php?tid=28961689" class="subject">普通当日帖B</a></td>
+          </tr>
+        </tbody></table>
+        """
+
+        signer = ljd.LJDSign.__new__(ljd.LJDSign)
+        signer.base_url = "https://6gmz.735-yj3bfjz.shop"
+
+        original_selector = ljd.Selector
+        original_scrapy = sys.modules.get("scrapy")
+        try:
+            if getattr(ljd.Selector, "__name__", "") == "DummySelector":
+                sys.modules.pop("scrapy", None)
+                real_scrapy = importlib.import_module("scrapy")
+                ljd.Selector = real_scrapy.Selector
+
+            # 无当日新帖（如 12-18）时，跳过置顶/锁帖/广告行，按顺序回退到普通帖
+            fallback_targets = signer.extract_candidate_targets(html, today_str="[12-18]")
+            self.assertEqual(
+                [
+                    ("https://6gmz.735-yj3bfjz.shop/read.php?tid=28945481", "普通旧帖A"),
+                    ("https://6gmz.735-yj3bfjz.shop/read.php?tid=28961689", "普通当日帖B"),
+                ],
+                fallback_targets,
+            )
+
+            # 有当日新帖（如 12-19）时，优先排在最前
+            today_targets = signer.extract_candidate_targets(html, today_str="[12-19]")
+            self.assertEqual(
+                [
+                    ("https://6gmz.735-yj3bfjz.shop/read.php?tid=28961689", "普通当日帖B"),
+                    ("https://6gmz.735-yj3bfjz.shop/read.php?tid=28945481", "普通旧帖A"),
+                ],
+                today_targets,
+            )
+        finally:
+            ljd.Selector = original_selector
+            if original_scrapy is not None:
+                sys.modules["scrapy"] = original_scrapy
+
+    def test_ljd_auto_reply_retries_next_candidate_on_reply_failure(self):
+        import ljd
+
+        signer = ljd.LJDSign.__new__(ljd.LJDSign)
+        signer.pwl = MagicMock()
+        signer._reply_succeeded = None
+        signer.get_targets = MagicMock(return_value=[
+            ("https://example.test/read.php?tid=1001", "帖子1"),
+            ("https://example.test/read.php?tid=1002", "帖子2"),
+        ])
+        signer.reply = MagicMock(side_effect=[False, True])
+
+        self.assertTrue(signer.auto_reply())
+        self.assertTrue(signer._reply_succeeded)
+        self.assertEqual(2, signer.reply.call_count)
+        self.assertEqual(("https://example.test/read.php?tid=1002", "帖子2"), signer.reply.call_args.args)
+
+    def test_ljd_sign_skips_captcha_when_auto_reply_failed(self):
+        import ljd
+
+        signer = ljd.LJDSign.__new__(ljd.LJDSign)
+        signer.base_url = "https://example.test"
+        signer.pwl = MagicMock()
+        signer.session = MagicMock()
+        signer._tencent_ticket = MagicMock()
+        signer._reply_succeeded = False
+
+        # 未签到 + 回帖失败 -> 跳过滑块和 POST
+        signer.session.get.return_value = FakeResponse(status_code=200, text="unsigned qdCaptchaStart")
+        signer._sign_state = lambda text: False
+        self.assertFalse(signer.sign())
+        signer._tencent_ticket.assert_not_called()
+        signer.session.post.assert_not_called()
+
+        # 若今日已签到，即使回帖失败仍应返回 True
+        signer.session.get.return_value = FakeResponse(status_code=200, text="signed")
+        signer._sign_state = lambda text: True
+        self.assertTrue(signer.sign())
+        signer._tencent_ticket.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
